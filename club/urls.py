@@ -19,6 +19,7 @@ urlpatterns = [
     path("evenements/", events.event_list, name="event_list"),
     path("evenements/<int:pk>/", events.event_detail, name="event_detail"),
     path("evenements/<int:pk>/rsvp/", events.event_rsvp, name="event_rsvp"),
+    path("evenements/<int:pk>/remplacant/", events.event_substitute, name="event_substitute"),
     path("m/<str:token>/", member.scan, name="scan"),
     path("staff/", staff.dashboard, name="staff_dashboard"),
     path("staff/evenements/<int:pk>/", staff.event_tools, name="staff_event"),

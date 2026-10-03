@@ -1,16 +1,19 @@
 from django.contrib import messages
 from django.db.models import Count, Q
+from django.forms.models import model_to_dict
 from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.utils.translation import gettext as _
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_http_methods, require_POST
 
 from club.decorators import member_required
-from club.models import RSVP, Event
+from club.forms import SubstituteForm
+from club.models import RSVP, Event, Substitute
 from club.services.events import attendees
 from club.services.federation import collected_ids
 from club.services.intros import intros_for, seats_for
+from club.services.substitutes import cancel, designate
 
 
 def visible_intros(member, event):
@@ -47,6 +50,7 @@ def event_detail(request, pk):
     context = {
         "event": event,
         "my_status": answer,
+        "substitute": Substitute.objects.filter(event=event, member=me).first(),
         "registered": registered,
         "attendee_count": attendees(event).count(),
         # (member, collected?) — None hides the footer on my own card
@@ -71,6 +75,45 @@ def event_rsvp(request, pk):
     RSVP.objects.update_or_create(event=event, member=request.member, defaults={"status": status})
     if status == RSVP.Status.YES:
         messages.success(request, _("C'est noté, à bientôt ! 🥂"))
+        removed = cancel(request, event, request.member)  # coming in person: nobody needs to take my place any more
+        if removed:
+            messages.info(request, _("Ton remplacement est annulé : on prévient %(name)s.") % {"name": removed.full_name})
     else:
         messages.info(request, _("C'est noté. On pensera à toi !"))
     return redirect("club:event_detail", pk=event.pk)
+
+
+@member_required
+@require_http_methods(["GET", "POST"])
+def event_substitute(request, pk):
+    """'Me faire remplacer': send someone in my place. Always MY substitute (request.member), never an id from the request."""
+    me = request.member
+    event = get_object_or_404(Event, pk=pk)
+    if event.is_past:
+        messages.error(request, _("Cet événement est déjà passé."))
+        return redirect("club:event_detail", pk=event.pk)
+    substitute = Substitute.objects.filter(event=event, member=me).first()
+    if substitute:
+        form = SubstituteForm(initial=model_to_dict(substitute, fields=SubstituteForm.Meta.fields))
+    else:
+        form = SubstituteForm(initial={"company": me.company})  # most of the time a colleague
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "cancel":
+            removed = cancel(request, event, me)
+            if removed:
+                messages.info(request, _("Ton remplacement est annulé : on prévient %(name)s.") % {"name": removed.full_name})
+            return redirect("club:event_detail", pk=event.pk)
+        if action != "save":
+            return HttpResponseBadRequest("Unknown action")
+        form = SubstituteForm(request.POST)
+        if form.is_valid():
+            substitute, emailed = designate(request, event, me, form.cleaned_data)
+            if emailed:
+                message = _("C'est noté : %(name)s te représentera, et un e-mail avec toutes les infos vient de partir.")
+                messages.success(request, message % {"name": substitute.full_name})
+            else:
+                message = _("C'est noté : %(name)s te représentera, mais l'e-mail n'a pas pu partir. Préviens cette personne directement.")
+                messages.warning(request, message % {"name": substitute.full_name})
+            return redirect("club:event_detail", pk=event.pk)
+    return render(request, "club/event_substitute.html", {"event": event, "substitute": substitute, "form": form})

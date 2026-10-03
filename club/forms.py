@@ -2,7 +2,7 @@ from django import forms
 from django.contrib.auth.forms import AuthenticationForm
 from django.utils.translation import gettext_lazy as _
 
-from club.models import InvitationRequest, Member
+from club.models import InvitationRequest, Member, Substitute
 
 
 class EmailAuthenticationForm(AuthenticationForm):
@@ -118,6 +118,34 @@ class MagicLinkRequestForm(forms.Form):
         label=_("E-mail"),
         widget=forms.EmailInput(attrs={"class": "input", "autocomplete": "email", "autocapitalize": "none", "autofocus": True}),
     )
+
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()
+
+
+class SubstituteForm(forms.ModelForm):
+    """Who comes in my place at an event. Same look and autocomplete hints as the public invitation form."""
+
+    class Meta:
+        model = Substitute
+        fields = ["first_name", "last_name", "email", "company", "job_title"]
+        labels = {
+            "first_name": _("Prénom"),
+            "last_name": _("Nom"),
+            "email": _("E-mail"),
+            "company": _("Entreprise"),
+            "job_title": _("Fonction (facultative)"),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.widget.attrs["class"] = "input"
+        self.fields["first_name"].widget.attrs.update({"autocomplete": "given-name", "autofocus": True})
+        self.fields["last_name"].widget.attrs["autocomplete"] = "family-name"
+        self.fields["email"].widget.attrs.update({"autocomplete": "email", "autocapitalize": "none"})
+        self.fields["company"].widget.attrs["autocomplete"] = "organization"
+        self.fields["job_title"].widget.attrs["autocomplete"] = "organization-title"
 
     def clean_email(self):
         return self.cleaned_data["email"].strip().lower()

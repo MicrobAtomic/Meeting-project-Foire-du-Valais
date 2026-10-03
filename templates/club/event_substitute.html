@@ -1,0 +1,54 @@
+{% extends "base.html" %}{% load i18n club_ui %}
+{% block title %}{% translate "Me faire remplacer" %} · {{ event.title }} · {{ SITE_NAME }}{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-xl space-y-5">
+  <p><a href="{% url 'club:event_detail' event.pk %}" class="text-sm text-stone-600 hover:text-red-700">← {{ event.title }}</a></p>
+
+  <section class="card space-y-3">
+    <div class="flex items-start gap-3">
+      <div class="text-4xl" aria-hidden="true">🔁</div>
+      <div class="min-w-0">
+        <h1 class="text-2xl font-semibold">{% translate "Me faire remplacer" %}</h1>
+        <p class="text-stone-600">{{ event.title }} · {{ event.starts_at|datetime_long }}</p>
+      </div>
+    </div>
+    <p class="text-sm">{% translate "Tu ne peux pas venir ? Envoie quelqu'un de ton entreprise à ta place : il ou elle reçoit un e-mail avec toutes les infos, et son badge l'attend à l'accueil." %}</p>
+  </section>
+
+  {% if substitute %}
+  <section class="card space-y-1">
+    <h2 class="font-semibold">🔁 {% translate "Ton remplacement" %}</h2>
+    <p class="font-medium">{{ substitute.full_name }}</p>
+    <p class="text-sm text-stone-600">{% if substitute.job_title %}{{ substitute.job_title }} · {% endif %}{{ substitute.company }}</p>
+    <p class="text-sm text-stone-600">{{ substitute.email }}</p>
+  </section>
+  {% endif %}
+
+  <section class="card space-y-4">
+    <h2 class="font-semibold">{% if substitute %}{% translate "Modifier les infos" %}{% else %}{% translate "Qui vient à ta place ?" %}{% endif %}</h2>
+    <form method="post" class="space-y-4">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="save">
+      {% if form.non_field_errors %}<p class="rounded-xl bg-red-50 p-3 text-sm text-red-900" role="alert">{{ form.non_field_errors.0 }}</p>{% endif %}
+      <div class="grid gap-4 sm:grid-cols-2">
+        {% include "club/_field.html" with field=form.first_name %}
+        {% include "club/_field.html" with field=form.last_name %}
+      </div>
+      {% include "club/_field.html" with field=form.email %}
+      <div class="grid gap-4 sm:grid-cols-2">
+        {% include "club/_field.html" with field=form.company %}
+        {% include "club/_field.html" with field=form.job_title %}
+      </div>
+      <button type="submit" class="btn btn-primary w-full">{% if substitute %}{% translate "Enregistrer et renvoyer l'e-mail" %}{% else %}{% translate "Envoyer l'invitation" %}{% endif %}</button>
+    </form>
+  </section>
+
+  {% if substitute %}
+  <form method="post" class="text-center">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="cancel">
+    <button type="submit" class="btn btn-secondary">{% translate "Annuler le remplacement" %}</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

@@ -30,6 +30,13 @@
       {% elif my_status == "no" %}{% translate "Tu as répondu que tu ne viens pas." %}
       {% else %}❓ {% translate "Tu n'as pas encore répondu." %}{% endif %}
     </p>
+    <div class="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-stone-100 pt-3 text-sm">
+      {% if substitute %}
+      <p>🔁 {% blocktranslate with name=substitute.full_name %}Tu seras représenté·e par {{ name }}.{% endblocktranslate %} <a href="{% url 'club:event_substitute' event.pk %}" class="font-medium text-red-700 underline">{% translate "Modifier" %}</a></p>
+      {% else %}
+      <a href="{% url 'club:event_substitute' event.pk %}" class="font-medium text-red-700 hover:underline">🔁 {% translate "Je ne peux pas venir : me faire remplacer" %}</a>
+      {% endif %}
+    </div>
   </section>
   {% endif %}
 
