@@ -1,15 +1,18 @@
 from django.contrib import messages
 from django.db.models import Count, Q
 from django.forms.models import model_to_dict
-from django.http import HttpResponseBadRequest
+from django.http import HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 from django.utils.translation import gettext as _
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from club.decorators import member_required
 from club.forms import SubstituteForm
 from club.models import RSVP, Event, Substitute
+from club.services.calendar import event_ics
 from club.services.events import attendees
 from club.services.federation import collected_ids
 from club.services.intros import intros_for, seats_for
@@ -117,3 +120,18 @@ def event_substitute(request, pk):
                 messages.warning(request, message % {"name": substitute.full_name})
             return redirect("club:event_detail", pk=event.pk)
     return render(request, "club/event_substitute.html", {"event": event, "substitute": substitute, "form": form})
+
+
+@member_required
+@require_GET
+def event_calendar(request, pk):
+    """'Ajouter à mon agenda': the event as an .ics file that Apple, Google and Outlook calendars open. Read-only."""
+    event = get_object_or_404(Event, pk=pk)
+    ics = event_ics(
+        event,
+        event_url=request.build_absolute_uri(reverse("club:event_detail", args=[event.pk])),
+        substitute_url=request.build_absolute_uri(reverse("club:event_substitute", args=[event.pk])),
+    )
+    response = HttpResponse(ics, content_type="text/calendar; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{slugify(event.title) or "evenement"}.ics"'
+    return response

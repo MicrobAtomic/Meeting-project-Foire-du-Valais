@@ -36,6 +36,7 @@
       {% else %}
       <a href="{% url 'club:event_substitute' event.pk %}" class="font-medium text-red-700 hover:underline">🔁 {% translate "Je ne peux pas venir : me faire remplacer" %}</a>
       {% endif %}
+      <a href="{% url 'club:event_calendar' event.pk %}" class="font-medium text-red-700 hover:underline">📅 {% translate "Ajouter à mon agenda" %}</a>
     </div>
   </section>
   {% endif %}

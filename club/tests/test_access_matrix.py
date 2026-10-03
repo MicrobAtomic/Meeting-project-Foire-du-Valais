@@ -15,7 +15,7 @@ PUBLIC = {  # reachable without an account (nothing about members is exposed the
 }
 MEMBER = {  # members only (a Member profile is required)
     "club:home", "club:onboarding", "club:album", "club:profile_edit", "club:my_qr", "club:invite",
-    "club:event_substitute",
+    "club:event_substitute", "club:event_calendar",
     "club:member_detail", "club:member_vcard", "club:event_list", "club:event_detail", "club:event_rsvp", "club:scan",
 }
 STAFF = {"club:staff_dashboard", "club:staff_event", "club:staff_badges"}
@@ -46,7 +46,7 @@ class AccessMatrixTests(TestCase):
         self.args = {
             "club:member_detail": [self.bob.pk], "club:member_vcard": [self.bob.pk], "club:event_detail": [self.event.pk],
             "club:event_rsvp": [self.event.pk], "club:scan": [self.bob.qr_token],
-            "club:event_substitute": [self.event.pk],
+            "club:event_substitute": [self.event.pk], "club:event_calendar": [self.event.pk],
             "club:staff_event": [self.event.pk], "club:staff_badges": [self.event.pk],
         }
 

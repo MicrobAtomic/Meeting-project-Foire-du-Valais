@@ -1,16 +1,19 @@
 """Se faire remplacer pour une soirée : formulaire, e-mails, annulation, isolation entre membres."""
 
+import re
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from django.core import mail
-from django.test import Client, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone, translation
 
 from club.forms import SubstituteForm
 from club.models import RSVP, Event, Match, SeatAssignment, Substitute
+from club.services.calendar import escape_text, event_ics, fold
 from club.services.events import attendees, generate_matches, generate_seating, seated_guests
 from club.tests.helpers import assert_csp_clean, make_member, make_staff
 
@@ -451,4 +454,128 @@ class StaffSideTests(SubstituteTestCase):
         generate_matches(self.event)
         self.assertFalse(Match.objects.filter(event=self.event, member_a=self.lukas).exists())
         self.assertFalse(Match.objects.filter(event=self.event, member_b=self.lukas).exists())
+
+
+def unfold(ics):
+    """The content lines of an .ics file once the folded lines are joined back (RFC 5545 section 3.1)."""
+    return ics.replace("\r\n ", "").split("\r\n")
+
+
+class CalendarFileTests(SubstituteTestCase):
+    def setUp(self):
+        super().setUp()
+        self.calendar_url = reverse("club:event_calendar", args=[self.event.pk])
+
+    def properties(self, response):
+        return dict(line.split(":", 1) for line in unfold(response.content.decode()) if ":" in line)
+
+    def test_download_headers(self):
+        response = self.client.get(self.calendar_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "text/calendar; charset=utf-8")
+        self.assertEqual(response["Content-Disposition"], 'attachment; filename="diner-dautomne.ics"')
+
+    def test_file_uses_crlf_and_short_lines(self):
+        content = self.client.get(self.calendar_url).content.decode()
+        self.assertTrue(content.startswith("BEGIN:VCALENDAR\r\n"))
+        self.assertTrue(content.endswith("END:VEVENT\r\nEND:VCALENDAR\r\n"))
+        self.assertNotIn("\n", content.replace("\r\n", ""))  # no bare line feed
+        self.assertNotIn("\r", content.replace("\r\n", ""))
+        for line in content.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75, line)
+
+    def test_event_data_in_utc_with_a_stable_uid(self):
+        properties = self.properties(self.client.get(self.calendar_url))
+        self.assertEqual(properties["UID"], f"event-{self.event.pk}@club-des-affaires")
+        self.assertEqual(properties["DTSTART"], "20301015T170000Z")  # 19:00 in Switzerland
+        self.assertEqual(properties["DTEND"], "20301015T200000Z")  # three hours later
+        self.assertRegex(properties["DTSTAMP"], r"^\d{8}T\d{6}Z$")
+        self.assertEqual(properties["SUMMARY"], "Dîner d'automne")
+        self.assertEqual(properties["LOCATION"], "Salle des Bisses\\, Martigny")
+        self.assertEqual(properties["URL"], f"http://testserver{self.detail_url}")
+        self.assertEqual(self.properties(self.client.get(self.calendar_url))["UID"], properties["UID"])  # same on every download
+
+    def test_description_has_the_text_the_page_and_the_substitution_link(self):
+        description = self.properties(self.client.get(self.calendar_url))["DESCRIPTION"]
+        self.assertIn("Apéritif debout\\, puis trois services à trois tables différentes.", description)
+        self.assertIn(f"http://testserver{self.detail_url}", description)
+        self.assertIn(f"Empêché·e ? Fais-toi remplacer : http://testserver{self.url}", description)
+        self.assertLess(description.index("Apéritif"), description.index(self.detail_url))
+        self.assertLess(description.index(self.detail_url), description.index("Empêché·e"))
+
+    def test_the_link_is_on_the_event_page_for_upcoming_events_only(self):
+        page = self.client.get(self.detail_url)
+        self.assertContains(page, f'href="{self.calendar_url}"')
+        self.assertContains(page, "Ajouter à mon agenda")
+        past = self.client.get(reverse("club:event_detail", args=[self.past.pk]))
+        self.assertNotContains(past, "Ajouter à mon agenda")
+
+    def test_only_members_can_download_and_nothing_can_be_posted(self):
+        self.assertEqual(self.client.post(self.calendar_url).status_code, 405)
+        self.client.logout()
+        response = self.client.get(self.calendar_url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+    def test_unknown_event_is_404_and_a_title_without_letters_still_gets_a_file_name(self):
+        self.assertEqual(self.client.get(reverse("club:event_calendar", args=[9999])).status_code, 404)
+        self.event.title = "🍷"
+        self.event.save()
+        self.assertIn('filename="evenement.ics"', self.client.get(self.calendar_url)["Content-Disposition"])
+
+
+class IcsFormatTests(SimpleTestCase):
+    def make_event(self, **extra):
+        fields = {"pk": 7, "title": "Soirée", "kind": "dinner", "location": "Martigny", "description": "",
+                  "starts_at": datetime(2030, 1, 15, 19, 0, tzinfo=ZoneInfo("Europe/Zurich"))}
+        fields.update(extra)
+        return Event(**fields)
+
+    def ics(self, **extra):
+        with translation.override("fr"):
+            return event_ics(self.make_event(**extra), "https://club.example/e/7/", "https://club.example/e/7/remplacant/")
+
+    def test_text_is_escaped(self):
+        self.assertEqual(escape_text("a;b,c\\d"), "a\\;b\\,c\\\\d")
+        self.assertEqual(escape_text("un\ndeux\r\ntrois\rquatre"), "un\\ndeux\\ntrois\\nquatre")
+        self.assertEqual(escape_text("tab\tok\x00\x0bgone"), "tab\tokgone")  # control characters would corrupt the file
+
+    def test_a_dangerous_title_cannot_add_properties(self):
+        ics = self.ics(title="Soirée\r\nATTENDEE:mailto:spy@example.com", location="Lieu; avec, des\\ pièges")
+        self.assertNotIn("\r\nATTENDEE", ics)
+        self.assertIn("SUMMARY:Soirée\\nATTENDEE:mailto:spy@example.com\r\n", ics)
+        self.assertIn("LOCATION:Lieu\\; avec\\, des\\\\ pièges\r\n", ics)
+
+    def test_folding_keeps_lines_short_and_never_cuts_a_character(self):
+        for text in ("x" * 300, "é" * 200, "🍷" * 80, "ab" + "é" * 100, "a" * 74 + "é" + "b" * 80):
+            lines = fold("DESCRIPTION:" + text)
+            for line in lines:
+                self.assertLessEqual(len(line.encode("utf-8")), 75)
+            self.assertTrue(all(line.startswith(" ") for line in lines[1:]))
+            self.assertEqual("".join([lines[0]] + [line[1:] for line in lines[1:]]), "DESCRIPTION:" + text)
+        self.assertEqual(fold("SHORT:line"), ["SHORT:line"])
+        self.assertEqual(len(fold("x" * 75)), 1)  # exactly 75 octets fits
+        self.assertEqual(len(fold("x" * 76)), 2)
+
+    def test_a_long_description_survives_folding_and_escaping(self):
+        description = ("Apéritif; puis dîner, avec un \\ et 🍷 des retours\nà la ligne. " * 12).strip()
+        ics = self.ics(description=description)
+        for line in ics.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75)
+        value = next(line for line in unfold(ics) if line.startswith("DESCRIPTION:"))[len("DESCRIPTION:"):]
+        text = re.sub(r"\\(.)", lambda m: "\n" if m.group(1) == "n" else m.group(1), value)  # what a calendar app reads
+        self.assertTrue(text.startswith(description))
+        self.assertTrue(text.endswith("Empêché·e ? Fais-toi remplacer : https://club.example/e/7/remplacant/"))
+
+    def test_start_is_converted_to_utc_and_the_stamp_is_now(self):
+        now = datetime(2030, 1, 2, 3, 4, 5, tzinfo=dt_timezone.utc)
+        with mock.patch("django.utils.timezone.now", return_value=now):
+            ics = self.ics()
+        self.assertIn("DTSTART:20300115T180000Z\r\n", ics)  # 19:00 CET is 18:00 UTC
+        self.assertIn("DTEND:20300115T210000Z\r\n", ics)
+        self.assertIn("DTSTAMP:20300102T030405Z\r\n", ics)
+
+    def test_event_without_description_still_has_the_links(self):
+        description = next(line for line in unfold(self.ics()) if line.startswith("DESCRIPTION:"))
+        self.assertTrue(description.startswith("DESCRIPTION:https://club.example/e/7/\\n\\nEmpêché·e"))
 
