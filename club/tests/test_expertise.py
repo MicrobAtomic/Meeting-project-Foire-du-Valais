@@ -13,6 +13,7 @@ from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
+from django.template import Context, Template
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -539,6 +540,17 @@ class CardExpertiseTests(ThemesTestCase):
         self.assertNotContains(response, "Je peux aider sur")
         self.assertNotContains(response, "Je cherche")
 
+    def test_each_line_only_appears_when_it_is_filled_in(self):
+        url = reverse("club:member_detail", args=[self.alice.pk])
+        self.give(self.alice, offers=["export"])
+        html = self.client.get(url).content.decode()
+        self.assertIn("Je peux aider sur", html)
+        self.assertNotIn("Je cherche", html)
+        self.give(self.alice, needs=["export"])
+        html = self.client.get(url).content.decode()
+        self.assertNotIn("Je peux aider sur", html)
+        self.assertIn("Je cherche", html)
+
     def test_the_compact_card_shows_two_offers_at_most_and_no_needs(self):
         html = self.client.get(reverse("club:album")).content.decode()
         self.assertIn(chip(self.themes["digital"]), html)
@@ -568,6 +580,24 @@ class CardExpertiseTests(ThemesTestCase):
             member = make_member(f"extra{number}@example.com")
             self.give(member, offers=["digital", "export"], needs=["logistique"])
         self.assertEqual(album_queries(), few)
+
+    def test_the_template_tag_costs_one_query_per_card_without_prefetch_and_none_with_it(self):
+        template = Template('{% load club_ui %}{% expertise_with member "offer" as offers %}'
+                            '{% expertise_with member "need" as needs %}{{ offers|length }}-{{ needs|length }}')
+        member = Member.objects.get(pk=self.bob.pk)  # nothing prefetched on this instance
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(template.render(Context({"member": member})), "3-2")
+        self.assertEqual(len(queries), 1)  # both lines at once, themes included
+        member = Member.objects.prefetch_related("expertise_links__expertise").get(pk=self.bob.pk)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(template.render(Context({"member": member})), "3-2")
+        self.assertEqual(len(queries), 0)
+
+    def test_the_themes_are_listed_in_display_order_whatever_the_order_they_were_picked_in(self):
+        self.give(self.alice, offers=["logistique", "financement", "digital"])
+        html = self.client.get(reverse("club:member_detail", args=[self.alice.pk])).content.decode()
+        positions = [html.index(chip(self.themes[slug])) for slug in ("digital", "financement", "logistique")]
+        self.assertEqual(positions, sorted(positions))
 
     def test_a_single_card_fetches_its_themes_in_a_constant_number_of_queries(self):
         url = reverse("club:member_detail", args=[self.bob.pk])
