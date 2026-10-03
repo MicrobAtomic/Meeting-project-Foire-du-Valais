@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import timedelta
 
 from django.contrib import messages
@@ -12,7 +13,7 @@ from django.views.decorators.http import require_http_methods
 
 from club.decorators import staff_required
 from club.forms import SeatingForm
-from club.models import RSVP, Event, InvitationRequest, Match, SeatingPlan, Tag
+from club.models import RSVP, Event, InvitationRequest, Match, SeatingPlan, Substitute, Tag
 from club.services.events import attendees, generate_matches, generate_seating
 from club.services.federation import (
     active_connections,
@@ -66,12 +67,26 @@ def matches_for_display(event):
     ]
 
 
+@dataclass(frozen=True)
+class SubstituteSeat:
+    """What the plan shows where a member sends a substitute: the attributes the template reads on a Member."""
+
+    sector: str
+    full_name: str
+
+
 def seating_for_display(plan):
-    """[{'label': 'Entrée', 'tables': [{'number': 1, 'members': [Member, …]}, …]}, …]"""
+    """[{'label': 'Entrée', 'tables': [{'number': 1, 'members': [Member, …]}, …]}, …]
+    The seat of a member who sends a substitute shows 'Anna Muster (pour Lukas Imboden)'."""
+    substitutes = {s.member_id: s for s in Substitute.objects.filter(event_id=plan.event_id)}
     rounds = {}
     for seat in plan.assignments.select_related("member"):
         tables = rounds.setdefault(seat.round_index, {})
-        tables.setdefault(seat.table_number, []).append(seat.member)
+        guest = seat.member
+        if guest.pk in substitutes:
+            name = _("%(name)s (pour %(member)s)") % {"name": substitutes[guest.pk].full_name, "member": guest.full_name}
+            guest = SubstituteSeat(sector=guest.sector, full_name=name)
+        tables.setdefault(seat.table_number, []).append(guest)
     return [
         {
             "label": round_label(index),
@@ -107,6 +122,7 @@ def event_tools(request, pk):
     context = {
         "event": event,
         "attendee_count": attendees(event).count(),
+        "substitutes": Substitute.objects.filter(event=event).select_related("member"),
         "seating_form": seating_form,
         "matches": matches_for_display(event),
         "plan": plan,
@@ -120,12 +136,14 @@ BADGES_PER_PAGE = 8  # 2 columns x 4 rows on an A4 sheet
 
 @staff_required
 def badges(request, pk):
-    """Printable name badges (A4, 2 x 4): first name, company, 'Parle-moi de…', and the QR code that opens the card."""
+    """Printable name badges (A4, 2 x 4): first name, company, 'Parle-moi de…', and the QR code that opens the card.
+    The substitutes come last, with no QR code (they are not members): (substitute, None)."""
     event = get_object_or_404(Event, pk=pk)
     members = attendees(event).select_related("user").order_by("last_name", "first_name")
     badges = [
         (member, qr_svg(request.build_absolute_uri(reverse("club:scan", args=[member.qr_token]))))
         for member in members
     ]
+    badges += [(substitute, None) for substitute in Substitute.objects.filter(event=event).select_related("member")]
     pages = [badges[i : i + BADGES_PER_PAGE] for i in range(0, len(badges), BADGES_PER_PAGE)]
     return render(request, "staff/badges.html", {"event": event, "pages": pages, "badge_count": len(badges)})

@@ -10,8 +10,9 @@ from django.urls import reverse
 from django.utils import timezone, translation
 
 from club.forms import SubstituteForm
-from club.models import RSVP, Event, Substitute
-from club.tests.helpers import assert_csp_clean, make_member
+from club.models import RSVP, Event, Match, SeatAssignment, Substitute
+from club.services.events import attendees, generate_matches, generate_seating, seated_guests
+from club.tests.helpers import assert_csp_clean, make_member, make_staff
 
 DINNER_START = datetime(2030, 10, 15, 17, 0, tzinfo=dt_timezone.utc)  # 19:00 in Switzerland (CEST), a Tuesday
 
@@ -315,3 +316,139 @@ class PagesTests(SubstituteTestCase):
         page = self.client.get(reverse("club:event_detail", args=[self.past.pk]))
         self.assertNotContains(page, "me faire remplacer")
         self.assertNotContains(page, "Ajouter à mon agenda")
+
+
+class StaffSideTests(SubstituteTestCase):
+    """What the team sees: the event tools, the badges to print and the rotating tables."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff = make_staff()
+        self.crowd = [make_member(f"m{i}@example.com", first_name=f"Prénom{i}", last_name=f"Nom{i}") for i in range(7)]
+        for member in self.crowd:
+            RSVP.objects.create(event=self.event, member=member, status="yes")
+        self.tools_url = reverse("club:staff_event", args=[self.event.pk])
+        self.badges_url = reverse("club:staff_badges", args=[self.event.pk])
+
+    def substitute_for(self, member, **extra):
+        client = Client()
+        client.force_login(member.user)
+        client.post(self.url, anna(**extra))
+
+    def as_staff(self, url):
+        self.client.force_login(self.staff)
+        return self.client.get(url)
+
+    def test_event_tools_say_nothing_about_substitutes_when_there_are_none(self):
+        page = self.as_staff(self.tools_url)
+        assert_csp_clean(self, page)
+        self.assertNotContains(page, "remplaçant")
+        self.assertNotContains(page, "Remplaçant")
+
+    def test_event_tools_count_and_list_the_substitutes(self):
+        self.substitute_for(self.lukas)
+        page = self.as_staff(self.tools_url)
+        assert_csp_clean(self, page)
+        self.assertContains(page, "+ 1 remplaçant·e</p>")
+        self.assertContains(page, "🔁 Remplaçant·e·s")
+        self.assertContains(page, "Anna Muster")
+        self.assertContains(page, "Lärchenwerk AG")
+        self.assertContains(page, "remplace Lukas Imboden")
+        self.assertContains(page, 'href="mailto:anna.muster@example.com"')
+        self.assertContains(page, "7 inscrits")  # the substitute is not counted as a registered member
+        self.substitute_for(self.alice, first_name="Bernard", last_name="Zurbriggen", email="bernard@example.com")
+        page = self.as_staff(self.tools_url)
+        self.assertContains(page, "+ 2 remplaçant·e·s")
+        self.assertContains(page, "remplace Alice Aubert")
+
+    def test_substitute_data_is_escaped(self):
+        self.substitute_for(self.lukas, first_name="<script>alert(1)</script>")
+        page = self.as_staff(self.tools_url)
+        self.assertNotContains(page, "<script>alert(1)</script>")
+        self.assertContains(page, "&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    def test_one_badge_per_substitute_after_those_of_the_members_without_qr_code(self):
+        self.substitute_for(self.lukas)
+        response = self.as_staff(self.badges_url)
+        assert_csp_clean(self, response)
+        badges = [badge for page in response.context["pages"] for badge in page]
+        self.assertEqual(response.context["badge_count"], 8)  # 7 members + 1 substitute
+        self.assertEqual([qr is None for _person, qr in badges], [False] * 7 + [True])
+        person, qr = badges[-1]
+        self.assertEqual((person.first_name, person.last_name, person.company), ("Anna", "Muster", "Lärchenwerk AG"))
+        self.assertContains(response, "Anna")
+        self.assertContains(response, "Muster")
+        self.assertContains(response, "Invité·e · remplace Lukas Imboden")
+        self.assertContains(response, "8 badges")
+        self.assertEqual(response.content.decode().count("<svg"), 7)  # a QR code per member, none for the substitute
+
+    def test_badges_of_substitutes_follow_the_sheets_of_eight(self):
+        self.substitute_for(self.lukas)
+        self.substitute_for(self.alice, first_name="Bernard", last_name="Zurbriggen", email="bernard@example.com")
+        response = self.as_staff(self.badges_url)
+        self.assertEqual([len(page) for page in response.context["pages"]], [8, 1])
+        self.assertEqual(response.context["badge_count"], 9)
+
+    def test_a_member_who_comes_back_loses_the_badge_of_the_substitute(self):
+        self.substitute_for(self.lukas)
+        self.client.force_login(self.lukas.user)
+        self.client.post(reverse("club:event_rsvp", args=[self.event.pk]), {"status": "yes"})
+        response = self.as_staff(self.badges_url)
+        self.assertEqual(response.context["badge_count"], 8)  # lukas himself, no substitute any more
+        self.assertNotContains(response, "Invité·e")
+
+    def test_the_seat_of_a_replaced_member_is_planned_and_shows_the_substitute(self):
+        self.substitute_for(self.lukas)
+        self.assertEqual(attendees(self.event).count(), 7)  # lukas is not coming himself...
+        self.assertIn(self.lukas, seated_guests(self.event))  # ...but his seat is planned
+        plan = generate_seating(self.event, rounds=2, table_size=4)
+        self.assertEqual(SeatAssignment.objects.filter(plan=plan).count(), 8 * 2)
+        self.assertEqual(SeatAssignment.objects.filter(plan=plan, member=self.lukas).count(), 2)
+        page = self.as_staff(self.tools_url)
+        self.assertContains(page, "Anna Muster (pour Lukas Imboden)", count=2)  # once per service
+        self.assertNotContains(page, "Lukas Imboden</li>")  # the member himself is not listed
+        self.assertContains(page, "Prénom0 Nom0</li>")
+
+    def test_a_plan_made_before_the_substitution_shows_the_substitute_without_being_regenerated(self):
+        RSVP.objects.filter(event=self.event, member=self.crowd[0]).update(status="yes")
+        plan = generate_seating(self.event, rounds=1, table_size=4)
+        self.assertEqual(SeatAssignment.objects.filter(plan=plan, member=self.crowd[0]).count(), 1)
+        self.substitute_for(self.crowd[0])
+        page = self.as_staff(self.tools_url)
+        self.assertContains(page, "Anna Muster (pour Prénom0 Nom0)")
+        self.assertNotContains(page, "Prénom0 Nom0</li>")
+
+    def test_the_seat_is_given_back_when_the_substitution_is_cancelled(self):
+        self.substitute_for(self.lukas)
+        self.client.force_login(self.lukas.user)
+        self.client.post(self.url, {"action": "cancel"})
+        self.assertNotIn(self.lukas, seated_guests(self.event))
+        plan = generate_seating(self.event, rounds=2, table_size=4)
+        self.assertEqual(SeatAssignment.objects.filter(plan=plan).count(), 7 * 2)
+
+    def test_without_substitutes_the_seated_guests_are_exactly_the_attendees(self):
+        self.assertEqual(list(seated_guests(self.event)), list(attendees(self.event)))
+        RSVP.objects.filter(event=self.event, member=self.crowd[0]).update(status="no")
+        self.crowd[1].user.is_active = False
+        self.crowd[1].user.save()
+        self.assertEqual(list(seated_guests(self.event)), list(attendees(self.event)))
+
+    def test_inactive_accounts_and_other_events_do_not_take_a_seat(self):
+        other = Event.objects.create(title="Autre soirée", kind="dinner", location="Sion",
+                                     starts_at=timezone.now() + timedelta(days=30))
+        Substitute.objects.create(event=other, member=self.alice, first_name="Zoé", last_name="Z", email="z@example.com",
+                                  company="Aubert SA")
+        self.assertNotIn(self.alice, seated_guests(self.event))
+        Substitute.objects.create(event=self.event, member=self.alice, first_name="Zoé", last_name="Z",
+                                  email="z@example.com", company="Aubert SA")
+        self.assertIn(self.alice, seated_guests(self.event))
+        self.alice.user.is_active = False
+        self.alice.user.save()
+        self.assertNotIn(self.alice, seated_guests(self.event))
+
+    def test_substitutes_get_no_introductions(self):
+        self.substitute_for(self.lukas)
+        generate_matches(self.event)
+        self.assertFalse(Match.objects.filter(event=self.event, member_a=self.lukas).exists())
+        self.assertFalse(Match.objects.filter(event=self.event, member_b=self.lukas).exists())
+

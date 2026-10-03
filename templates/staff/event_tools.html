@@ -8,6 +8,7 @@
     <h1 class="text-2xl font-semibold">{{ event|kind_emoji }} {{ event.title }}</h1>
     <p class="text-stone-600">{{ event.starts_at|datetime_long }} · 📍 {{ event.location }}</p>
     <p class="mt-1 text-sm">👥 {% blocktranslate count n=attendee_count %}{{ n }} inscrit{% plural %}{{ n }} inscrits{% endblocktranslate %}</p>
+    {% if substitutes %}<p class="text-sm text-stone-600">{% blocktranslate count n=substitutes|length %}+ {{ n }} remplaçant·e{% plural %}+ {{ n }} remplaçant·e·s{% endblocktranslate %}</p>{% endif %}
   </section>
 
   <div class="no-print grid gap-4 md:grid-cols-2">
@@ -16,6 +17,20 @@
       <p class="text-sm text-stone-600">{% translate "Un badge par inscrit à imprimer sur feuilles A4 : prénom, entreprise, sujet de conversation et QR code." %}</p>
       <a href="{% url 'club:staff_badges' event.pk %}" class="btn btn-secondary">{% translate "Ouvrir les badges" %}</a>
     </section>
+
+    {% if substitutes %}
+    <section class="card space-y-3 md:col-span-2">
+      <h2 class="font-semibold">🔁 {% translate "Remplaçant·e·s" %}</h2>
+      <ul class="divide-y divide-stone-100 text-sm">
+        {% for s in substitutes %}
+        <li class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2">
+          <p><span class="font-medium">{{ s.full_name }}</span> · {{ s.company }}</p>
+          <p class="text-stone-600">{% blocktranslate with name=s.member.full_name %}remplace {{ name }}{% endblocktranslate %} · <a href="mailto:{{ s.email }}" class="text-red-700 hover:underline">{{ s.email }}</a></p>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
 
     <section class="card space-y-3">
       <h2 class="font-semibold">🤝 {% translate "Rencontres proposées" %}</h2>

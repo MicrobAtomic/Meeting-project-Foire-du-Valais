@@ -1,9 +1,10 @@
 from collections import defaultdict
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from club.models import RSVP, Connection, Event, Match, Member, MemberTag, SeatAssignment, SeatingPlan
+from club.models import RSVP, Connection, Event, Match, Member, MemberTag, SeatAssignment, SeatingPlan, Substitute
 from club.services.matching import Profile, compute_matches
 from club.services.seating import Guest, compute_seating
 
@@ -12,6 +13,14 @@ def attendees(event):
     return Member.objects.filter(
         rsvps__event=event, rsvps__status=RSVP.Status.YES, user__is_active=True
     ).distinct()
+
+
+def seated_guests(event):
+    """Members who get a seat at the rotating tables: those who come, and those who send a substitute
+    (the substitute takes the seat of the member they replace)."""
+    coming = RSVP.objects.filter(event=event, status=RSVP.Status.YES).values("member_id")
+    replaced = Substitute.objects.filter(event=event).values("member_id")
+    return Member.objects.filter(user__is_active=True).filter(Q(pk__in=coming) | Q(pk__in=replaced))
 
 
 def connected_pairs(member_ids) -> set[tuple[int, int]]:
@@ -71,7 +80,7 @@ def generate_matches(event, per_person: int = 3) -> int:
 
 @transaction.atomic
 def generate_seating(event, rounds: int = 3, table_size: int = 6) -> SeatingPlan:
-    members = list(attendees(event))
+    members = list(seated_guests(event))
     ids = [m.pk for m in members]
     result = compute_seating(
         [Guest(id=m.pk, sector=m.sector, languages=m.languages) for m in members],
