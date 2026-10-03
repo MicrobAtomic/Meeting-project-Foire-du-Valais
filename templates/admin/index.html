@@ -1,0 +1,36 @@
+{% extends "admin/index.html" %}{% load i18n %}
+{% block content %}
+<div class="module" id="club-howto">
+  <h2>{% translate "Mode d'emploi" %}</h2>
+  <p>{% translate "Cinq gestes suffisent pour faire vivre le Club. Chacun a son lien." %}</p>
+  <ol>
+    <li>
+      <strong>{% translate "Créer un événement" %}</strong><br>
+      {% translate "Événements → Ajouter. Coche « repas assis » pour un dîner, « bingo des rencontres » pour un apéro debout." %}<br>
+      <a href="{% url 'admin:club_event_add' %}" class="addlink">{% translate "Ajouter un événement" %}</a>
+    </li>
+    <li>
+      <strong>{% translate "Une semaine avant" %}</strong><br>
+      {% translate "Tableau de bord → Préparer : les rencontres, le plan de tables si c'est un dîner, les badges à imprimer." %}<br>
+      <a href="{% url 'club:staff_dashboard' %}" class="changelink">{% translate "Ouvrir le tableau de bord" %}</a>
+    </li>
+    <li>
+      <strong>{% translate "Nouvelle demande d'invitation" %}</strong><br>
+      {% translate "Passe son statut à « Acceptée » : le compte est créé et l'e-mail de bienvenue part tout seul." %}<br>
+      <a href="{% url 'admin:club_invitationrequest_changelist' %}" class="changelink">{% translate "Voir les demandes" %}</a>
+    </li>
+    <li>
+      <strong>{% translate "Un membre n'arrive plus à se connecter" %}</strong><br>
+      {% translate "Membres → coche-le → « Envoyer un lien de connexion »." %}<br>
+      <a href="{% url 'admin:club_member_changelist' %}" class="changelink">{% translate "Ouvrir les membres" %}</a>
+    </li>
+    <li>
+      <strong>{% translate "Un membre quitte le Club" %}</strong><br>
+      {% translate "Membres → coche-le → « Désactiver »." %}<br>
+      <a href="{% url 'admin:club_member_changelist' %}" class="changelink">{% translate "Ouvrir les membres" %}</a>
+    </li>
+  </ol>
+  <p class="help">{% translate "Tout le reste (rencontres, plans de tables, cases de bingo) est calculé automatiquement : pas besoin d'y toucher." %}</p>
+</div>
+{{ block.super }}
+{% endblock %}

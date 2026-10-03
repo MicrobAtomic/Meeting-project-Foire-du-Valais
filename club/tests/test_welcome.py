@@ -1,10 +1,13 @@
 """Accepting an invitation request creates the account and e-mails a link to choose a password."""
 
 import re
+from datetime import timedelta
 from unittest import mock
 from urllib.parse import urlparse
 
 from django.conf import settings
+from django.contrib import admin
+from django.contrib.admin.utils import flatten_fieldsets
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core import mail
@@ -13,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone, translation
 from django.utils.translation import gettext
 
-from club.models import Connection, InvitationRequest, Member, Sector
+from club.models import RSVP, BingoSquare, Connection, Event, InvitationRequest, Member, Sector, SeatingPlan, Substitute
 from club.services import welcome
 from club.tests.helpers import PASSWORD, assert_csp_clean, make_member, make_staff
 
@@ -520,3 +523,196 @@ class MemberActionTests(WelcomeTestCase):
         self.assertTrue(self.staff.is_active)
         self.bob.user.refresh_from_db()
         self.assertFalse(self.bob.user.is_active)
+
+
+class AdminHomeTests(WelcomeTestCase):
+    def test_the_home_page_explains_the_five_gestures_before_the_list_of_models(self):
+        response = self.client.get(reverse("admin:index"))
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn("Gestion du Club", html)  # the title of the home page
+        self.assertIn("Mode d'emploi", html)
+        for text in (
+            "Créer un événement", "« repas assis »", "« bingo des rencontres »",
+            "Une semaine avant", "Tableau de bord → Préparer",
+            "Nouvelle demande d'invitation", "« Acceptée »", "l'e-mail de bienvenue part tout seul",
+            "Un membre n'arrive plus à se connecter", "« Envoyer un lien de connexion »",
+            "Un membre quitte le Club", "« Désactiver »",
+            "Tout le reste (rencontres, plans de tables, cases de bingo) est calculé automatiquement : pas besoin d'y toucher.",
+        ):
+            self.assertIn(text, html)
+        for url in (reverse("admin:club_event_add"), reverse("club:staff_dashboard"),
+                    reverse("admin:club_invitationrequest_changelist"), reverse("admin:club_member_changelist")):
+            self.assertIn(f'href="{url}"', html)
+        self.assertLess(html.index('id="club-howto"'), html.index("app-club"))  # the guide comes before the models
+
+    def test_every_link_of_the_guide_opens(self):
+        html = self.client.get(reverse("admin:index")).content.decode()
+        start = html.index('id="club-howto"')
+        guide = html[start:html.index("</div>", start)]  # the guide holds no other div
+        links = re.findall(r'href="(/[^"]*)"', guide)
+        self.assertEqual(len(links), 5)
+        for link in links:
+            self.assertEqual(self.client.get(link).status_code, 200, link)
+
+    def test_the_title_of_the_administration(self):
+        self.assertEqual(str(admin.site.index_title), "Gestion du Club")
+
+
+class AdminPagesTests(WelcomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.request = RequestFactory().get("/")
+        self.request.user = self.staff
+
+    def club_admins(self):
+        return {model: model_admin for model, model_admin in admin.site._registry.items() if model._meta.app_label == "club"}
+
+    def test_every_list_and_add_page_of_the_club_opens(self):
+        for model, model_admin in self.club_admins().items():
+            name = model._meta.model_name
+            self.assertEqual(self.client.get(reverse(f"admin:club_{name}_changelist")).status_code, 200, name)
+            expected = 200 if model_admin.has_add_permission(self.request) else 403  # matches and plans are generated, not typed
+            self.assertEqual(self.client.get(reverse(f"admin:club_{name}_add")).status_code, expected, name)
+
+    def test_substitutes_are_managed_here_and_bingo_squares_are_not(self):
+        self.assertTrue(admin.site.is_registered(Substitute))
+        self.assertFalse(admin.site.is_registered(BingoSquare))  # generated for each player: nothing to type
+
+    def test_forms_are_split_in_described_blocks_and_no_field_is_lost(self):
+        expected = {
+            Member: ["Identité", "Carte et affinités", "Coordonnées", "Club", "Technique"],
+            Event: ["L'événement", "Animations"],
+            InvitationRequest: ["Candidat·e", "Suivi"],
+        }
+        for model, titles in expected.items():
+            fieldsets = self.club_admins()[model].get_fieldsets(self.request)
+            self.assertEqual([str(name) for name, _options in fieldsets], titles, model)
+            for name, options in fieldsets:
+                self.assertTrue(options.get("description"), f"{model.__name__}: {name} says nothing")
+            shown = set(flatten_fieldsets(fieldsets))
+            editable = {f.name for f in model._meta.concrete_fields if f.editable and not f.primary_key}
+            self.assertEqual(editable - shown, set(), f"{model.__name__}: fields missing from the form")
+        technical = self.club_admins()[Member].get_fieldsets(self.request)[-1][1]
+        self.assertEqual(tuple(technical["classes"]), ("collapse",))
+        self.assertEqual(technical["fields"], ("user", "qr_token", "referral_code", "created_at"))
+
+    def test_the_event_form_tells_how_to_choose_the_animations(self):
+        page = self.client.get(reverse("admin:club_event_add"))
+        self.assertContains(page, "Animations")
+        self.assertContains(page, "Choisis les animations : tables tournantes pour un dîner assis, "
+                                  "bingo des rencontres pour un apéro debout. Le reste se prépare depuis Tableau de bord → Préparer.")
+        self.assertContains(page, 'name="has_seating"')
+        self.assertContains(page, 'name="has_bingo"')
+
+    def test_the_member_form_is_organised_and_in_french(self):
+        member = make_member("alice@example.com", first_name="Alice", last_name="Alpin")
+        page = self.client.get(reverse("admin:club_member_change", args=[member.pk]))
+        for title in ("Identité", "Carte et affinités", "Coordonnées", "Club", "Technique"):
+            self.assertContains(page, title)
+        self.assertContains(page, "alice@example.com")  # the e-mail is on the card of the member (read-only)
+        self.assertContains(page, "<details")  # the technical block is folded
+        self.assertContains(page, "Code de parrainage")
+        self.assertContains(page, "Code du QR")
+        self.assertNotContains(page, "Referral code")
+        self.assertNotContains(page, "Qr token")
+
+    def test_the_invitation_form_separates_the_candidate_from_the_follow_up(self):
+        invitation = self.invitation()
+        page = self.client.get(reverse("admin:club_invitationrequest_change", args=[invitation.pk]))
+        for text in ("Candidat·e", "Suivi", "Ce que la personne a rempli sur le site", "passes pas le statut à « Acceptée »"):
+            self.assertContains(page, text)
+        for readonly in ("member", "welcome_sent_at", "created_at"):
+            self.assertNotContains(page, f'name="{readonly}"')  # shown, never typed
+
+    def test_the_invitation_list_shows_what_the_team_needs(self):
+        sponsor = make_member("camille@example.com", first_name="Camille", last_name="Rey")
+        invitation = self.invitation(language="de", referred_by=sponsor)
+        self.run_action("accept_requests", invitation)
+        page = self.client.get(self.changelist)
+        for header in ("Nom complet", "Entreprise", "Fonction", "E-mail", "Parrain ou marraine", "Langue", "Statut",
+                       "Compte créé", "Reçue le"):
+            self.assertContains(page, header)
+        for text in ("Marie Dupont", "Camille Rey", "Deutsch"):
+            self.assertContains(page, text)
+        member = Member.objects.get(user__email="marie.dupont@example.com")
+        self.assertContains(page, f'href="{reverse("admin:club_member_change", args=[member.pk])}"')  # link to the new card
+        for lookup in ("status__exact=accepted", "language__exact=de"):
+            self.assertContains(self.client.get(self.changelist + "?" + lookup), "Marie Dupont")
+        self.assertNotContains(self.client.get(self.changelist + "?language__exact=en"), "Marie Dupont")
+
+
+class EventAdminTests(WelcomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.changelist = reverse("admin:club_event_changelist")
+        soon = timezone.now() + timedelta(days=5)
+        self.dinner = Event.objects.create(title="Dîner test", kind="dinner", location="Martigny", starts_at=soon, has_seating=True)
+        self.apero = Event.objects.create(title="Apéro test", kind="apero", location="Sion", starts_at=soon, has_bingo=True)
+        for i in range(8):
+            member = make_member(f"m{i}@example.com", sector=["tech", "finance"][i % 2])
+            for event in (self.dinner, self.apero):
+                RSVP.objects.create(event=event, member=member, status=RSVP.Status.YES)
+
+    def test_the_list_shows_the_bingo_and_links_to_the_preparation(self):
+        page = self.client.get(self.changelist)
+        self.assertContains(page, "Bingo des rencontres")  # column header
+        self.assertContains(page, "Repas assis")
+        for event in (self.dinner, self.apero):
+            link = reverse("club:staff_event", args=[event.pk])
+            self.assertContains(page, f'<a href="{link}">Préparer</a>', html=True)
+            self.assertEqual(self.client.get(link).status_code, 200)  # the staff page opens for the superuser
+
+    def test_the_seating_action_skips_events_without_a_seated_dinner_and_says_so(self):
+        response = self.client.post(
+            self.changelist, {"action": "make_seating", "_selected_action": [self.apero.pk, self.dinner.pk]}, follow=True
+        )
+        self.assertFalse(SeatingPlan.objects.filter(event=self.apero).exists())
+        self.assertEqual(SeatingPlan.objects.get(event=self.dinner).assignments.count(), 8 * 3)
+        warnings = [m for m in messages_of(response) if m.startswith("Apéro test : pas de repas assis")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Coche « repas assis »", warnings[0])
+        self.assertTrue(any(m.startswith("Dîner test :") and "nouvelles paires" in m for m in messages_of(response)))
+
+    def test_matches_can_still_be_generated(self):
+        self.client.post(self.changelist, {"action": "make_matches", "_selected_action": [self.apero.pk]})
+        self.assertTrue(self.apero.matches.exists())
+
+
+class SubstituteAdminTests(WelcomeTestCase):
+    def setUp(self):
+        super().setUp()
+        soon = timezone.now() + timedelta(days=5)
+        self.dinner = Event.objects.create(title="Dîner test", kind="dinner", location="Martigny", starts_at=soon)
+        self.other = Event.objects.create(title="Apéro test", kind="apero", location="Sion", starts_at=soon)
+        self.alice = make_member("alice@example.com", first_name="Alice", last_name="Alpin", company="Alpin SA")
+        self.bob = make_member("bob@example.com", first_name="Bob", last_name="Bobson")
+        Substitute.objects.create(event=self.dinner, member=self.alice, first_name="Léa", last_name="Colleague",
+                                  email="lea@example.com", company="Alpin SA", job_title="Associée")
+        Substitute.objects.create(event=self.other, member=self.bob, first_name="Noé", last_name="Remplaçant",
+                                  email="noe@example.com", company="Bob SA")
+        self.changelist = reverse("admin:club_substitute_changelist")
+
+    def test_the_list_shows_who_replaces_whom_and_where(self):
+        page = self.client.get(self.changelist)
+        for text in ("Nom complet", "Entreprise", "Membre remplacé", "Événement", "E-mail", "Créé le",
+                     "Léa Colleague", "Alpin SA", "Alice Alpin", "Dîner test", "lea@example.com"):
+            self.assertContains(page, text)
+
+    def test_it_can_be_filtered_by_event_and_searched(self):
+        by_event = self.client.get(self.changelist + f"?event__id__exact={self.dinner.pk}")
+        self.assertContains(by_event, "Léa Colleague")
+        self.assertNotContains(by_event, "Noé Remplaçant")
+        for query in ("lea%40example.com", "Colleague", "Alpin", "Bobson"):
+            found = self.client.get(self.changelist + f"?q={query}")
+            self.assertEqual(found.status_code, 200, query)
+            self.assertEqual(found.context["cl"].result_count, 1, query)
+
+    def test_a_substitute_can_be_added_from_the_administration(self):
+        carol = make_member("carol@example.com", first_name="Carol", last_name="Cotter")
+        response = self.client.post(reverse("admin:club_substitute_add"), {
+            "event": self.dinner.pk, "member": carol.pk, "first_name": "Zoé", "last_name": "Suppléante",
+            "email": "zoe@example.com", "company": "Test SA", "job_title": "",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(Substitute.objects.filter(member=carol, event=self.dinner).exists())

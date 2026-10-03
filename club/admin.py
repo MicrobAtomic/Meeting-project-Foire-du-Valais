@@ -20,6 +20,7 @@ from club.models import (
     MemberTag,
     SeatAssignment,
     SeatingPlan,
+    Substitute,
     Tag,
     new_qr_token,
 )
@@ -33,7 +34,7 @@ User = get_user_model()
 
 admin.site.site_header = f"{settings.SITE_NAME} — administration"
 admin.site.site_title = settings.SITE_NAME
-admin.site.index_title = _("Club des Affaires")
+admin.site.index_title = _("Gestion du Club")
 
 
 class MemberTagInline(admin.TabularInline):
@@ -42,16 +43,68 @@ class MemberTagInline(admin.TabularInline):
     autocomplete_fields = ["tag"]
 
 
+class MemberAdminForm(forms.ModelForm):
+    """Only there to give French labels to the read-only technical fields (they have no verbose name)."""
+
+    class Meta:
+        model = Member
+        fields = "__all__"
+        labels = {"qr_token": _("code du QR"), "referral_code": _("code de parrainage"), "created_at": _("créé le")}
+
+
 @admin.register(Member)
 class MemberAdmin(admin.ModelAdmin):
-    list_display = ["full_name", "company", "sector", "member_since", "rank_display", "connections", "visible_in_directory", "is_active"]
+    form = MemberAdminForm
+    list_display = [
+        "display_name", "company", "sector", "member_since", "rank_display", "connections", "visible_in_directory", "is_active",
+    ]
     list_filter = ["sector", "member_since", "is_founder", "speaks_de", "speaks_en", "visible_in_directory", "user__is_active"]
     list_select_related = ["user"]
     search_fields = ["first_name", "last_name", "company", "user__email"]
-    readonly_fields = ["qr_token", "referral_code", "created_at"]
+    readonly_fields = ["email", "qr_token", "referral_code", "created_at"]
     autocomplete_fields = ["user"]
     inlines = [MemberTagInline]
     actions = ["send_password_links", "send_login_links", "deactivate_members", "reactivate_members", "rotate_qr_token"]
+    fieldsets = (
+        (_("Identité"), {
+            "description": _("Ce qui s'affiche en haut de la carte du membre et sur son badge."),
+            "fields": (("first_name", "last_name"), ("company", "job_title")),
+        }),
+        (_("Carte et affinités"), {
+            "description": _(
+                "Le secteur et les langues servent à choisir les personnes à présenter. "
+                "Ses affinités (j'adore, bof, je déteste) sont en bas de la page."
+            ),
+            "fields": ("sector", "region", ("speaks_fr", "speaks_de", "speaks_en"), "fun_fact", "talk_to_me_about"),
+        }),
+        (_("Coordonnées"), {
+            "description": _("Visibles uniquement par les membres qu'il ou elle a rencontrés, jamais dans l'album."),
+            "fields": ("email", "phone", "linkedin_url"),
+        }),
+        (_("Club"), {
+            "description": _(
+                "L'année d'entrée donne le rang de la carte. Pour un membre qui part, ne le supprime pas : "
+                "utilise « Désactiver » dans la liste des membres (ses rencontres restent comptées)."
+            ),
+            "fields": ("member_since", "is_founder", "visible_in_directory", "onboarding_done"),
+        }),
+        (_("Technique"), {
+            "classes": ("collapse",),
+            "description": _(
+                "Rien à modifier ici : tout est géré automatiquement. "
+                "Pour remplacer le QR code d'un membre, utilise « Régénérer le QR code » dans la liste des membres."
+            ),
+            "fields": ("user", "qr_token", "referral_code", "created_at"),
+        }),
+    )
+
+    @admin.display(description=_("nom complet"), ordering="last_name")
+    def display_name(self, obj):
+        return obj.full_name
+
+    @admin.display(description=_("e-mail"))
+    def email(self, obj):
+        return obj.user.email if obj.user_id else None  # None: nothing to show yet on the "add" page
 
     @admin.display(description=_("rang"))
     def rank_display(self, obj):
@@ -129,12 +182,25 @@ class RSVPInline(admin.TabularInline):
 
 @admin.register(Event)
 class EventAdmin(admin.ModelAdmin):
-    list_display = ["title", "kind", "starts_at", "location", "has_seating", "attendees"]
+    list_display = ["title", "kind", "starts_at", "location", "has_seating", "has_bingo", "attendees", "prepare_link"]
     list_filter = ["kind", "has_seating"]
     search_fields = ["title", "location"]
     date_hierarchy = "starts_at"
     inlines = [RSVPInline]
     actions = ["make_matches", "make_seating"]
+    fieldsets = (
+        (_("L'événement"), {
+            "description": _("Titre, date et lieu : c'est ce que les membres voient dans la liste des événements."),
+            "fields": ("title", "kind", "starts_at", "location", "description"),
+        }),
+        (_("Animations"), {
+            "description": _(
+                "Choisis les animations : tables tournantes pour un dîner assis, bingo des rencontres pour un apéro debout. "
+                "Le reste se prépare depuis Tableau de bord → Préparer."
+            ),
+            "fields": ("has_seating", "has_bingo"),
+        }),
+    )
 
     def get_queryset(self, request):
         return super().get_queryset(request).annotate(
@@ -145,6 +211,10 @@ class EventAdmin(admin.ModelAdmin):
     def attendees(self, obj):
         return obj.yes_count
 
+    @admin.display(description=_("préparation"))
+    def prepare_link(self, obj):
+        return format_html('<a href="{}">{}</a>', reverse("club:staff_event", args=[obj.pk]), _("Préparer"))
+
     @admin.action(description=_("Générer « Tes 3 rencontres »"))
     def make_matches(self, request, queryset):
         for event in queryset:
@@ -154,6 +224,14 @@ class EventAdmin(admin.ModelAdmin):
     @admin.action(description=_("Générer le plan de tables (3 services, tables de 6)"))
     def make_seating(self, request, queryset):
         for event in queryset:
+            if not event.has_seating:
+                self.message_user(
+                    request,
+                    _("%(event)s : pas de repas assis, donc pas de plan de tables. Coche « repas assis » sur l'événement pour en faire un.")
+                    % {"event": event},
+                    level=messages.WARNING,
+                )
+                continue
             plan = generate_seating(event)
             self.message_user(
                 request,
@@ -238,6 +316,19 @@ class InvitationRequestAdmin(admin.ModelAdmin):
     autocomplete_fields = ["referred_by"]
     readonly_fields = ["member", "welcome_sent_at", "created_at"]
     actions = ["accept_requests", "resend_welcome_emails"]
+    fieldsets = (
+        (_("Candidat·e"), {
+            "description": _("Ce que la personne a rempli sur le site. Tu peux corriger une faute de frappe avant d'accepter."),
+            "fields": (("first_name", "last_name"), "email", ("company", "job_title"), "language", "referred_by", "message"),
+        }),
+        (_("Suivi"), {
+            "description": _(
+                "Nouvelle, puis Contactée quand tu as répondu, puis Acceptée ou Refusée. "
+                "Rien n'est envoyé à la personne tant que tu ne passes pas le statut à « Acceptée »."
+            ),
+            "fields": ("status", "member", "welcome_sent_at", "created_at"),
+        }),
+    )
 
     @admin.display(description=_("nom complet"), ordering="last_name")
     def candidate(self, obj):
@@ -315,3 +406,20 @@ class InvitationRequestAdmin(admin.ModelAdmin):
             request,
             ngettext("%(count)s e-mail de bienvenue envoyé.", "%(count)s e-mails de bienvenue envoyés.", sent) % {"count": sent},
         )
+
+
+@admin.register(Substitute)
+class SubstituteAdmin(admin.ModelAdmin):
+    list_display = ["display_name", "company", "member", "event", "email", "created"]
+    list_filter = ["event"]
+    list_select_related = ["member", "event"]
+    search_fields = ["first_name", "last_name", "company", "email", "member__first_name", "member__last_name"]
+    autocomplete_fields = ["member", "event"]
+
+    @admin.display(description=_("nom complet"), ordering="last_name")
+    def display_name(self, obj):
+        return obj.full_name
+
+    @admin.display(description=_("créé le"), ordering="created_at")
+    def created(self, obj):
+        return obj.created_at
