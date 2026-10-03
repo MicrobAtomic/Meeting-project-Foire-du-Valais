@@ -304,7 +304,7 @@ class Command(BaseCommand):
         if match is None:
             raise CommandError("Storyline broken: Camille must be introduced to Lukas for the upcoming dinner.")
         if {(helper, seeker) for helper, seeker, _slug in match.synergies} != {(camille.pk, lukas.pk), (lukas.pk, camille.pk)}:
-            raise CommandError("Storyline broken: Camille and Lukas must be a synergy both ways (digital, Swiss German market).")
+            raise CommandError("Storyline broken: Camille and Lukas must be able to help each other, both ways (digital, Swiss German market).")
         if Connection.involving(camille).count() != 2:
             raise CommandError("Storyline broken: Camille must start with exactly 2 connections.")
         index = club_stats()["index"]

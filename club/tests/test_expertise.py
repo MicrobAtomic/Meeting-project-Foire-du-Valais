@@ -5,17 +5,19 @@ A discreet door, never the core: affinities still weigh more than a synergy (see
 from datetime import timedelta
 from html import unescape
 from io import StringIO
-
 from unittest import mock
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone, translation
+from django.utils.html import escape
 
 from club import demo_data
 from club.management.commands import seed_demo
@@ -27,7 +29,7 @@ from club.services.matching import (
     MAX_SYNERGIES_PER_PAIR, WEIGHT_CROSS_SECTOR, WEIGHT_SHARED_LIKE, WEIGHT_SYNERGY, Profile, Proposal, compute_matches,
     pair_key, score_pair,
 )
-from club.tests.helpers import assert_csp_clean, make_member, make_staff
+from club.tests.helpers import PASSWORD, assert_csp_clean, make_member, make_staff
 
 FR = frozenset({"fr"})
 DE = frozenset({"de"})
@@ -362,3 +364,338 @@ class SynergyDisplayTests(TestCase):
         self.assertIn("🤝 💻 Digital & IA", html)
         self.assertIn("🤝 🇨🇭 Marché alémanique", html)
         assert_csp_clean(self, response)
+
+
+def chip(topic):
+    """The pill a card shows for a theme, as it appears in the HTML (labels are escaped there)."""
+    return f'<span class="chip">{topic.emoji} {escape(topic.label)}</span>'
+
+
+class ThemesTestCase(TestCase):
+    """Base: two members, five themes (in this display order), and Alice logged in."""
+
+    def setUp(self):
+        self.alice = make_member("alice@example.com", first_name="Alice", company="Alice SA")
+        self.bob = make_member("bob@example.com", first_name="Bob", company="Bob SA")
+        self.themes = {
+            slug: theme(slug, label_fr=label_fr, label_de=label_de, label_en=label_en, emoji=emoji, order=order)
+            for order, (slug, emoji, label_fr, label_de, label_en) in enumerate([
+                ("digital", "💻", "Digital & IA", "Digitalisierung & KI", "Digital & AI"),
+                ("marketing", "📣", "Marketing & communication", "Marketing & Kommunikation", "Marketing & communications"),
+                ("financement", "💰", "Financement", "Finanzierung", "Funding"),
+                ("export", "🌍", "Export & international", "Export & international", "Export & international"),
+                ("logistique", "🚚", "Logistique & transport", "Logistik & Transport", "Logistics & transport"),
+            ])
+        }
+        self.client.force_login(self.alice.user)
+
+    def give(self, member, offers=(), needs=()):
+        save_expertise(member, [self.themes[s] for s in offers], [self.themes[s] for s in needs])
+
+    def slugs(self, member, kind):
+        return set(MemberExpertise.objects.filter(member=member, kind=kind).values_list("expertise__slug", flat=True))
+
+    def html(self, response):
+        return unescape(response.content.decode())
+
+
+class ProfileExpertiseTests(ThemesTestCase):
+    """« 🧰 Je peux aider sur… » and « 🔎 Je cherche… » in the profile form: optional, 3 at most, mine only."""
+
+    def setUp(self):
+        super().setUp()
+        self.url = reverse("club:profile_edit")
+
+    def data(self, offers=(), needs=(), **extra):
+        data = {
+            "first_name": "Alice", "last_name": "Martin", "company": "Alice SA", "job_title": "CEO", "sector": "finance",
+            "region": "Sion", "speaks_fr": "on", "fun_fact": "", "talk_to_me_about": "", "phone": "", "linkedin_url": "",
+            "visible_in_directory": "on",
+            "offers": [self.themes[s].pk for s in offers], "needs": [self.themes[s].pk for s in needs],
+        }
+        data.update(extra)
+        return data
+
+    def ticked(self, response, field):
+        return {w.data["label"] for w in response.context["form"][field] if w.data["selected"]}
+
+    def test_the_form_offers_both_groups_with_the_discreet_help_text(self):
+        response = self.client.get(self.url)
+        assert_csp_clean(self, response)
+        html = self.html(response)
+        for text in ("Entraide entre membres", "Je peux aider sur…", "Je cherche…", "🧰", "🔎",
+                     "Facultatif, 3 au plus. C'est une porte ouverte, pas une vitrine commerciale."):
+            self.assertIn(text, html)
+        for field in ("offers", "needs"):
+            self.assertEqual(html.count(f'name="{field}"'), 5)  # one checkbox per theme
+        self.assertIn("💻 Digital & IA", html)
+        self.assertIn("🚚 Logistique & transport", html)
+
+    def test_my_current_themes_are_ticked(self):
+        self.give(self.alice, offers=["digital", "export"], needs=["financement"])
+        self.give(self.bob, offers=["logistique"], needs=["marketing"])
+        response = self.client.get(self.url)
+        self.assertEqual(self.ticked(response, "offers"), {"💻 Digital & IA", "🌍 Export & international"})
+        self.assertEqual(self.ticked(response, "needs"), {"💰 Financement"})
+
+    def test_posting_saves_my_themes_for_me_only(self):
+        self.give(self.bob, offers=["logistique"], needs=["marketing"])
+        response = self.client.post(self.url, self.data(offers=["digital", "marketing"], needs=["financement"]))
+        self.assertRedirects(response, reverse("club:member_detail", args=[self.alice.pk]), fetch_redirect_response=False)
+        self.assertEqual(self.slugs(self.alice, OFFER), {"digital", "marketing"})
+        self.assertEqual(self.slugs(self.alice, NEED), {"financement"})
+        self.assertEqual((self.slugs(self.bob, OFFER), self.slugs(self.bob, NEED)), ({"logistique"}, {"marketing"}))
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.last_name, "Martin")  # the rest of the profile is saved in the same step
+
+    def test_three_themes_per_group_are_fine_and_replace_the_previous_ones(self):
+        self.give(self.alice, offers=["digital"], needs=["export"])
+        response = self.client.post(self.url, self.data(offers=["marketing", "financement", "export"],
+                                                         needs=["digital", "logistique", "export"]))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.slugs(self.alice, OFFER), {"marketing", "financement", "export"})
+        self.assertEqual(self.slugs(self.alice, NEED), {"digital", "logistique", "export"})
+
+    def test_a_fourth_theme_is_refused_with_a_clear_message_and_nothing_is_saved(self):
+        self.give(self.alice, offers=["digital"])
+        four = ["digital", "marketing", "financement", "export"]
+        for field, kind_label, payload in (
+            ("offers", "Je peux aider sur", {"offers": four}),
+            ("needs", "Je cherche", {"needs": four}),
+        ):
+            response = self.client.post(self.url, self.data(company="Changée SA", **payload))
+            self.assertEqual(response.status_code, 200, field)
+            self.assertContains(response, 'role="alert"')
+            self.assertIn(f"Choisis 3 thèmes au plus pour « {kind_label} ».", self.html(response), field)
+            self.alice.refresh_from_db()
+            self.assertEqual(self.alice.company, "Alice SA", field)  # nothing of the form was saved
+            self.assertEqual((self.slugs(self.alice, OFFER), self.slugs(self.alice, NEED)), ({"digital"}, set()), field)
+
+    def test_what_was_ticked_is_kept_when_the_form_is_shown_again(self):
+        response = self.client.post(self.url, self.data(offers=["digital", "marketing", "financement", "export"], needs=["logistique"]))
+        self.assertEqual(len(self.ticked(response, "offers")), 4)
+        self.assertEqual(self.ticked(response, "needs"), {"🚚 Logistique & transport"})
+
+    def test_an_unknown_theme_is_refused(self):
+        response = self.client.post(self.url, self.data(offers=["digital"], needs=[]) | {"needs": [987654]})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'role="alert"')
+        self.assertFalse(MemberExpertise.objects.exists())
+
+    def test_unticking_everything_clears_my_themes(self):
+        self.give(self.alice, offers=["digital", "export"], needs=["financement"])
+        self.assertEqual(self.client.post(self.url, self.data()).status_code, 302)
+        self.assertFalse(MemberExpertise.objects.filter(member=self.alice).exists())
+
+    def test_a_member_cannot_reach_the_themes_of_somebody_else(self):
+        self.give(self.bob, offers=["logistique"], needs=["marketing"])
+        before = sorted(MemberExpertise.objects.filter(member=self.bob).values_list("pk", "expertise__slug", "kind"))
+        self.client.post(self.url, self.data(
+            offers=["digital"], member=self.bob.pk, member_id=self.bob.pk, user=self.bob.user_id, pk=self.bob.pk,
+            **{"expertise_links-0-member": self.bob.pk, "expertise_links-0-expertise": self.themes["export"].pk,
+               "expertise_links-0-kind": "offer", "expertise_links-TOTAL_FORMS": "1"}))
+        self.assertEqual(sorted(MemberExpertise.objects.filter(member=self.bob).values_list("pk", "expertise__slug", "kind")), before)
+        self.assertEqual(self.slugs(self.alice, OFFER), {"digital"})
+
+    def test_a_get_never_writes(self):
+        self.client.get(self.url, {"offers": self.themes["digital"].pk, "needs": self.themes["export"].pk})
+        self.assertFalse(MemberExpertise.objects.exists())
+
+    def test_without_any_theme_in_the_database_the_section_is_simply_absent(self):
+        Expertise.objects.all().delete()
+        response = self.client.get(self.url)
+        assert_csp_clean(self, response)
+        self.assertNotContains(response, "Entraide entre membres")
+        self.assertEqual(self.client.post(self.url, self.data()).status_code, 302)
+
+    def test_the_themes_are_named_in_german_and_english(self):
+        self.addCleanup(translation.activate, settings.LANGUAGE_CODE)
+        for language, expected in (("de", "💻 Digitalisierung & KI"), ("en", "💻 Digital & AI"), ("fr", "💻 Digital & IA")):
+            self.client.cookies[settings.LANGUAGE_COOKIE_NAME] = language
+            response = self.client.get(self.url)
+            self.assertIn(expected, self.html(response), language)
+
+
+class CardExpertiseTests(ThemesTestCase):
+    """The full card lists « Je peux aider sur » and « Je cherche »; the compact one at most 2 offers."""
+
+    def setUp(self):
+        super().setUp()
+        self.give(self.bob, offers=["digital", "marketing", "financement"], needs=["export", "logistique"])
+
+    def test_the_full_card_shows_both_lines_of_pills(self):
+        response = self.client.get(reverse("club:member_detail", args=[self.bob.pk]))
+        assert_csp_clean(self, response)
+        html = response.content.decode()
+        self.assertIn("Je peux aider sur", html)
+        self.assertIn("Je cherche", html)
+        for slug in ("digital", "marketing", "financement", "export", "logistique"):
+            self.assertIn(chip(self.themes[slug]), html, slug)
+        self.assertLess(html.index("Je peux aider sur"), html.index(chip(self.themes["digital"])))
+        self.assertLess(html.index(chip(self.themes["financement"])), html.index("Je cherche"))
+
+    def test_nothing_is_shown_when_nothing_is_filled_in(self):
+        response = self.client.get(reverse("club:member_detail", args=[self.alice.pk]))
+        self.assertNotContains(response, "Je peux aider sur")
+        self.assertNotContains(response, "Je cherche")
+
+    def test_the_compact_card_shows_two_offers_at_most_and_no_needs(self):
+        html = self.client.get(reverse("club:album")).content.decode()
+        self.assertIn(chip(self.themes["digital"]), html)
+        self.assertIn(chip(self.themes["marketing"]), html)
+        self.assertNotIn(chip(self.themes["financement"]), html)  # the 3rd offer only shows on the full card
+        self.assertNotIn(chip(self.themes["export"]), html)  # needs only show on the full card
+        self.assertNotIn(chip(self.themes["logistique"]), html)
+        self.assertIn("🧰", html)
+
+    def test_the_card_of_an_attendee_on_the_event_page_shows_the_themes_too(self):
+        event = Event.objects.create(is_published=True, title="Dîner", kind="dinner", location="Martigny",
+                                     starts_at=timezone.now() + timedelta(days=5))
+        for member in (self.alice, self.bob):
+            RSVP.objects.create(event=event, member=member, status=RSVP.Status.YES)
+        response = self.client.get(reverse("club:event_detail", args=[event.pk]))
+        assert_csp_clean(self, response)
+        self.assertIn(chip(self.themes["digital"]), response.content.decode())
+
+    def test_the_album_does_not_query_the_themes_once_per_card(self):
+        def album_queries():
+            with CaptureQueriesContext(connection) as queries:
+                self.assertEqual(self.client.get(reverse("club:album")).status_code, 200)
+            return len(queries)
+
+        few = album_queries()
+        for number in range(10):
+            member = make_member(f"extra{number}@example.com")
+            self.give(member, offers=["digital", "export"], needs=["logistique"])
+        self.assertEqual(album_queries(), few)
+
+    def test_a_single_card_fetches_its_themes_in_a_constant_number_of_queries(self):
+        url = reverse("club:member_detail", args=[self.bob.pk])
+
+        def queries_for_the_card():
+            with CaptureQueriesContext(connection) as queries:
+                self.client.get(url)
+            return len(queries)
+
+        many = queries_for_the_card()
+        save_expertise(self.bob, [self.themes["digital"]], [])
+        self.assertEqual(queries_for_the_card(), many)
+
+
+class AlbumHelpFilterTests(ThemesTestCase):
+    """« Peut m'aider sur… » (?aide=<slug>): the members who offer the theme, other filters untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.carla = make_member("carla@example.com", first_name="Carla", sector="finance", speaks_de=True)
+        self.dan = make_member("dan@example.com", first_name="Dan", sector="tech")
+        self.give(self.bob, offers=["digital"], needs=["financement"])
+        self.give(self.carla, offers=["digital", "financement"])
+        self.give(self.dan, offers=["export"], needs=["digital"])  # NEEDS digital: not somebody who can help on it
+
+    def album(self, **params):
+        response = self.client.get(reverse("club:album"), params)
+        self.assertEqual(response.status_code, 200)
+        return response
+
+    def names(self, response):
+        return sorted(m.first_name for m in response.context["members"])
+
+    def test_without_the_filter_everybody_is_listed(self):
+        self.assertEqual(self.names(self.album()), ["Bob", "Carla", "Dan"])
+
+    def test_the_filter_keeps_the_members_who_offer_the_theme(self):
+        self.assertEqual(self.names(self.album(aide="digital")), ["Bob", "Carla"])
+        self.assertEqual(self.names(self.album(aide="financement")), ["Carla"])  # Bob only LOOKS for it
+        self.assertEqual(self.names(self.album(aide="export")), ["Dan"])
+        self.assertEqual(self.names(self.album(aide="logistique")), [])  # nobody offers it: an empty result, not an error
+
+    def test_unknown_values_are_ignored_like_the_other_filters(self):
+        for junk in ("<hack>", "xx", "digital' OR '1'='1", "DIGITAL"):
+            self.assertEqual(self.names(self.album(aide=junk)), ["Bob", "Carla", "Dan"], junk)
+
+    def test_the_existing_filters_still_work_and_combine_with_it(self):
+        self.assertEqual(self.names(self.album(aide="digital", secteur="finance")), ["Carla"])
+        self.assertEqual(self.names(self.album(aide="digital", langue="de")), ["Carla"])
+        self.assertEqual(self.names(self.album(aide="digital", q="Bob")), ["Bob"])
+        self.assertEqual(self.names(self.album(secteur="tech")), ["Bob", "Dan"])
+        Connection.link(self.alice, self.bob)
+        self.assertEqual(self.names(self.album(aide="digital", statut="album")), ["Bob"])
+        self.assertEqual(self.names(self.album(aide="digital", statut="a-rencontrer")), ["Carla"])
+
+    def test_the_select_lists_the_themes_and_keeps_the_choice(self):
+        response = self.album(aide="export")
+        assert_csp_clean(self, response)
+        html = self.html(response)
+        self.assertIn('name="aide"', html)
+        self.assertIn("Peut m'aider sur…", html)
+        for slug in self.themes:
+            self.assertIn(f'<option value="{slug}"', html)
+        self.assertIn('<option value="export" selected>', html)
+        self.assertEqual(response.context["filters"]["help"], "export")
+
+    def test_without_any_theme_the_filter_is_not_offered(self):
+        Expertise.objects.all().delete()
+        response = self.album()
+        assert_csp_clean(self, response)
+        self.assertNotContains(response, 'name="aide"')
+
+    def test_hidden_cards_stay_hidden_whatever_they_offer(self):
+        self.carla.visible_in_directory = False
+        self.carla.save()
+        self.assertEqual(self.names(self.album(aide="digital")), ["Bob"])
+        Connection.link(self.alice, self.carla)
+        self.assertEqual(self.names(self.album(aide="digital")), ["Bob", "Carla"])
+
+
+class AdminExpertiseTests(ThemesTestCase):
+    def setUp(self):
+        super().setUp()
+        self.superuser = get_user_model().objects.create_superuser("admin@example.com", "admin@example.com", PASSWORD)
+        self.client.force_login(self.superuser)
+        self.url = reverse("admin:club_member_change", args=[self.bob.pk])
+
+    def inline_data(self, rows):
+        data = {"tag_links-TOTAL_FORMS": "0", "tag_links-INITIAL_FORMS": "0", "tag_links-MIN_NUM_FORMS": "0",
+                "tag_links-MAX_NUM_FORMS": "1000", "expertise_links-TOTAL_FORMS": str(len(rows)),
+                "expertise_links-INITIAL_FORMS": "0", "expertise_links-MIN_NUM_FORMS": "0", "expertise_links-MAX_NUM_FORMS": "1000"}
+        for index, (slug, kind) in enumerate(rows):
+            data[f"expertise_links-{index}-expertise"] = self.themes[slug].pk
+            data[f"expertise_links-{index}-kind"] = kind
+        return data
+
+    def member_data(self, rows):
+        data = {field.name: getattr(self.bob, field.name) for field in self.bob._meta.fields
+                if not field.is_relation and field.name not in {"id", "photo", "created_at", "admitted_at", "guest_access_until"}}
+        data.update(user=self.bob.user_id, **self.inline_data(rows))
+        return data
+
+    def test_the_member_page_has_the_inline_and_the_themes_page_lists_the_labels(self):
+        self.give(self.bob, offers=["digital"])
+        page = self.client.get(self.url)
+        self.assertContains(page, "expertise_links-TOTAL_FORMS")
+        changelist = self.client.get(reverse("admin:club_expertise_changelist"))
+        self.assertEqual(changelist.status_code, 200)
+        for label in ("Digital &amp; IA", "Digitalisierung &amp; KI", "Digital &amp; AI"):
+            self.assertContains(changelist, label)
+        self.assertContains(changelist, 'name="form-0-order"')  # the order is editable in the list
+
+    def test_the_staff_can_set_up_to_three_themes_per_kind(self):
+        rows = [("digital", "offer"), ("marketing", "offer"), ("export", "offer"),
+                ("financement", "need"), ("logistique", "need"), ("digital", "need")]
+        response = self.client.post(self.url, self.member_data(rows))
+        self.assertEqual(response.status_code, 302, getattr(response, "context", None) and response.context["errors"])
+        self.assertEqual(self.slugs(self.bob, OFFER), {"digital", "marketing", "export"})
+        self.assertEqual(self.slugs(self.bob, NEED), {"financement", "logistique", "digital"})
+
+    def test_a_fourth_theme_of_one_kind_is_refused_in_the_admin_too(self):
+        rows = [("digital", "need"), ("marketing", "offer"), ("export", "offer"), ("financement", "offer"), ("logistique", "offer")]
+        response = self.client.post(self.url, self.member_data(rows))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Choisis 3 thèmes au plus pour « Je peux aider sur ».", self.html(response))
+        self.assertFalse(MemberExpertise.objects.exists())
+
+    def test_the_same_theme_twice_in_the_same_kind_is_refused(self):
+        response = self.client.post(self.url, self.member_data([("digital", "offer"), ("digital", "offer")]))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(MemberExpertise.objects.exists())
