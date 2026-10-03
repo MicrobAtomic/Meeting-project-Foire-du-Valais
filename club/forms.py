@@ -1,5 +1,6 @@
 from django import forms
-from django.contrib.auth.forms import AuthenticationForm
+from django.contrib.auth import password_validation
+from django.contrib.auth.forms import AuthenticationForm, SetPasswordForm
 from django.utils.translation import gettext_lazy as _
 
 from club.models import InvitationRequest, Member
@@ -121,3 +122,26 @@ class MagicLinkRequestForm(forms.Form):
 
     def clean_email(self):
         return self.cleaned_data["email"].strip().lower()
+
+
+class WelcomeSetPasswordForm(SetPasswordForm):
+    """'Choisis ton mot de passe' (link of the welcome e-mail): Django's form, in tutoiement and with the site's
+    field style. The password rules themselves stay the ones of AUTH_PASSWORD_VALIDATORS."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.widget.attrs["class"] = "input"
+        first, second = self.fields["new_password1"], self.fields["new_password2"]
+        first.widget.attrs["autofocus"] = True
+        first.label = _("Mot de passe")
+        first.help_text = _("Au moins %(n)s caractères, pas trop faciles à deviner.") % {"n": self.min_length()}
+        second.label = _("Confirme ton mot de passe")
+        second.help_text = ""
+
+    @staticmethod
+    def min_length():
+        for validator in password_validation.get_default_password_validators():
+            if isinstance(validator, password_validation.MinimumLengthValidator):
+                return validator.min_length
+        return 8

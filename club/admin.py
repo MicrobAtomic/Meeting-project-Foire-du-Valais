@@ -1,7 +1,12 @@
+import logging
+
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
+from django.contrib.auth import get_user_model
 from django.db.models import Count, Q
+from django.urls import reverse
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import ngettext
 
@@ -18,9 +23,13 @@ from club.models import (
     Tag,
     new_qr_token,
 )
+from club.services import welcome
 from club.services.auth_links import send_login_link
 from club.services.events import generate_matches, generate_seating
 from club.ui import RANK_STYLE
+
+logger = logging.getLogger(__name__)
+User = get_user_model()
 
 admin.site.site_header = f"{settings.SITE_NAME} — administration"
 admin.site.site_title = settings.SITE_NAME
@@ -35,13 +44,14 @@ class MemberTagInline(admin.TabularInline):
 
 @admin.register(Member)
 class MemberAdmin(admin.ModelAdmin):
-    list_display = ["full_name", "company", "sector", "member_since", "rank_display", "connections", "visible_in_directory"]
-    list_filter = ["sector", "member_since", "is_founder", "speaks_de", "speaks_en", "visible_in_directory"]
+    list_display = ["full_name", "company", "sector", "member_since", "rank_display", "connections", "visible_in_directory", "is_active"]
+    list_filter = ["sector", "member_since", "is_founder", "speaks_de", "speaks_en", "visible_in_directory", "user__is_active"]
+    list_select_related = ["user"]
     search_fields = ["first_name", "last_name", "company", "user__email"]
     readonly_fields = ["qr_token", "referral_code", "created_at"]
     autocomplete_fields = ["user"]
     inlines = [MemberTagInline]
-    actions = ["send_login_links", "rotate_qr_token"]
+    actions = ["send_password_links", "send_login_links", "deactivate_members", "reactivate_members", "rotate_qr_token"]
 
     @admin.display(description=_("rang"))
     def rank_display(self, obj):
@@ -50,6 +60,10 @@ class MemberAdmin(admin.ModelAdmin):
     @admin.display(description=_("rencontres"))
     def connections(self, obj):
         return Connection.involving(obj).count()
+
+    @admin.display(boolean=True, description=_("actif"), ordering="user__is_active")
+    def is_active(self, obj):
+        return obj.user.is_active
 
     @admin.action(description=_("Envoyer un lien de connexion"))
     def send_login_links(self, request, queryset):
@@ -63,6 +77,41 @@ class MemberAdmin(admin.ModelAdmin):
             except Exception as error:  # mail server down, bad SMTP settings…
                 self.message_user(request, f"{member}: {error}", level=messages.ERROR)
         self.message_user(request, ngettext("%(count)s lien envoyé.", "%(count)s liens envoyés.", sent) % {"count": sent})
+
+    @admin.action(description=_("Envoyer un lien pour choisir son mot de passe"), permissions=["change"])
+    def send_password_links(self, request, queryset):
+        sent = 0
+        for member in queryset.select_related("user"):
+            if not member.user.is_active or not member.user.email:
+                continue
+            try:
+                welcome.send_password_email(request, member)
+                sent += 1
+            except Exception as error:  # mail server down, bad SMTP settings…
+                self.message_user(request, f"{member}: {error}", level=messages.ERROR)
+        self.message_user(request, ngettext("%(count)s lien envoyé.", "%(count)s liens envoyés.", sent) % {"count": sent})
+
+    @admin.action(description=_("Désactiver (a quitté le Club)"), permissions=["change"])
+    def deactivate_members(self, request, queryset):
+        """The card leaves the album and the person can no longer log in; the meetings stay in the numbers."""
+        if queryset.filter(user=request.user).exists():  # never lock yourself out of the administration
+            self.message_user(request, _("Tu ne peux pas désactiver ton propre compte."), level=messages.WARNING)
+        others = queryset.exclude(user=request.user)
+        count = User.objects.filter(member__in=others, is_active=True).update(is_active=False)
+        self.message_user(
+            request,
+            ngettext(
+                "%(count)s membre désactivé : sa carte n'apparaît plus dans l'album.",
+                "%(count)s membres désactivés : leurs cartes n'apparaissent plus dans l'album.",
+                count,
+            )
+            % {"count": count},
+        )
+
+    @admin.action(description=_("Réactiver"), permissions=["change"])
+    def reactivate_members(self, request, queryset):
+        count = User.objects.filter(member__in=queryset, is_active=False).update(is_active=True)
+        self.message_user(request, ngettext("%(count)s membre réactivé.", "%(count)s membres réactivés.", count) % {"count": count})
 
     @admin.action(description=_("Régénérer le QR code (l'ancien ne fonctionnera plus)"))
     def rotate_qr_token(self, request, queryset):
@@ -181,8 +230,88 @@ class SeatingPlanAdmin(admin.ModelAdmin):
 
 @admin.register(InvitationRequest)
 class InvitationRequestAdmin(admin.ModelAdmin):
-    list_display = ["first_name", "last_name", "company", "email", "referred_by", "status", "created_at"]
+    list_display = ["candidate", "company", "job_title", "email", "referred_by", "language", "status", "account", "created_at"]
     list_editable = ["status"]
-    list_filter = ["status"]
+    list_filter = ["status", "language"]
+    list_select_related = ["referred_by", "member"]
     search_fields = ["first_name", "last_name", "company", "email"]
     autocomplete_fields = ["referred_by"]
+    readonly_fields = ["member", "welcome_sent_at", "created_at"]
+    actions = ["accept_requests", "resend_welcome_emails"]
+
+    @admin.display(description=_("nom complet"), ordering="last_name")
+    def candidate(self, obj):
+        return f"{obj.first_name} {obj.last_name}"
+
+    @admin.display(description=InvitationRequest._meta.get_field("member").verbose_name, ordering="member")
+    def account(self, obj):
+        if obj.member_id is None:
+            return self.get_empty_value_display()
+        return format_html('<a href="{}">{}</a>', reverse("admin:club_member_change", args=[obj.member_id]), obj.member)
+
+    def save_model(self, request, obj, form, change):
+        """Passing the status to « Acceptée » (in the form or straight from the list) creates the account."""
+        super().save_model(request, obj, form, change)
+        if obj.status == InvitationRequest.Status.ACCEPTED and "status" in form.changed_data and not obj.member_id:
+            self.accept_and_report(request, obj)
+
+    def accept_and_report(self, request, invitation):
+        """Accept one request and tell the team what happened: all done, or the mail problem and what to do next."""
+        name = f"{invitation.first_name} {invitation.last_name}"
+        try:
+            welcome.accept(request, invitation)
+        except Exception as error:  # mail server down, bad SMTP settings…
+            if not InvitationRequest.objects.filter(pk=invitation.pk, member__isnull=False).exists():
+                raise  # the account itself was not created: that is not a mail problem
+            logger.exception("Welcome e-mail not sent for invitation request %s", invitation.pk)
+            self.message_user(
+                request,
+                _(
+                    "Compte créé pour %(name)s, mais l'e-mail de bienvenue n'est pas parti (%(error)s). "
+                    "Une fois le problème réglé, utilise l'action « Renvoyer l'e-mail de bienvenue »."
+                )
+                % {"name": name, "error": error},
+                level=messages.ERROR,
+            )
+        else:
+            self.message_user(
+                request,
+                _("Compte créé pour %(name)s : l'e-mail de bienvenue est parti.") % {"name": name},
+                level=messages.SUCCESS,
+            )
+
+    @admin.action(description=_("✅ Accepter : créer le compte et envoyer l'e-mail de bienvenue"), permissions=["change"])
+    def accept_requests(self, request, queryset):
+        for invitation in queryset.select_related("referred_by", "member"):
+            if invitation.member_id:
+                self.message_user(
+                    request,
+                    _("%(name)s a déjà un compte : rien à faire.") % {"name": f"{invitation.first_name} {invitation.last_name}"},
+                    level=messages.WARNING,
+                )
+            else:
+                self.accept_and_report(request, invitation)
+
+    @admin.action(description=_("Renvoyer l'e-mail de bienvenue"), permissions=["change"])
+    def resend_welcome_emails(self, request, queryset):
+        sent = 0
+        for invitation in queryset.select_related("referred_by", "member__user"):
+            name = f"{invitation.first_name} {invitation.last_name}"
+            if invitation.member_id is None:
+                self.message_user(
+                    request,
+                    _("%(name)s n'a pas encore de compte : passe d'abord la demande à « Acceptée ».") % {"name": name},
+                    level=messages.WARNING,
+                )
+                continue
+            if not invitation.member.user.is_active:
+                continue
+            try:
+                welcome.resend(request, invitation)
+                sent += 1
+            except Exception as error:  # mail server down, bad SMTP settings…
+                self.message_user(request, f"{name}: {error}", level=messages.ERROR)
+        self.message_user(
+            request,
+            ngettext("%(count)s e-mail de bienvenue envoyé.", "%(count)s e-mails de bienvenue envoyés.", sent) % {"count": sent},
+        )

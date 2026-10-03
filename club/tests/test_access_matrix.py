@@ -12,6 +12,7 @@ from club.tests.helpers import make_member, make_staff
 
 PUBLIC = {  # reachable without an account (nothing about members is exposed there)
     "login", "magic_login", "set_language", "club:landing", "club:magic_link_request", "club:join", "club:join_thanks",
+    "password_set",  # the welcome e-mail's link: the signed token in the URL is the credential (an invalid one just shows a page)
 }
 MEMBER = {  # members only (a Member profile is required)
     "club:home", "club:onboarding", "club:album", "club:profile_edit", "club:my_qr", "club:invite",
@@ -46,6 +47,7 @@ class AccessMatrixTests(TestCase):
             "club:member_detail": [self.bob.pk], "club:member_vcard": [self.bob.pk], "club:event_detail": [self.event.pk],
             "club:event_rsvp": [self.event.pk], "club:scan": [self.bob.qr_token],
             "club:staff_event": [self.event.pk], "club:staff_badges": [self.event.pk],
+            "password_set": ["MQ", "faux-lien"],  # made-up uid and token: an invalid link answers 200 with a friendly page
         }
 
     def url(self, name):

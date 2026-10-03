@@ -1,16 +1,19 @@
 import logging
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_not_required
+from django.contrib.auth.views import PasswordResetConfirmView
 from django.core.cache import cache
 from django.shortcuts import redirect, render
-from django.utils import timezone
+from django.urls import reverse_lazy
+from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_http_methods
 from sesame.views import LoginView as SesameLoginView
 
-from club.forms import InvitationRequestForm, MagicLinkRequestForm
+from club.forms import InvitationRequestForm, MagicLinkRequestForm, WelcomeSetPasswordForm
 from club.models import InvitationRequest, Member
 from club.services.auth_links import send_login_link
 
@@ -51,6 +54,9 @@ def join(request):
             if not form.is_bot and not recent.exists():
                 invitation = form.save(commit=False)
                 invitation.referred_by = referrer
+                language = (translation.get_language() or "")[:2]  # the language we will answer in
+                if language in dict(settings.LANGUAGES):
+                    invitation.language = language
                 invitation.save()
             return redirect("club:join_thanks")
     else:
@@ -92,3 +98,19 @@ def magic_link_request(request):
     else:
         form = MagicLinkRequestForm()
     return render(request, "public/magic_link_request.html", {"form": form})
+
+
+class WelcomePasswordView(PasswordResetConfirmView):
+    """The page the welcome e-mail opens: the new member chooses a password, is logged in and lands on their card.
+    Django checks the signed link; an invalid or already used one shows the same page, with a way out."""
+
+    form_class = WelcomeSetPasswordForm
+    template_name = "registration/password_set.html"
+    post_reset_login = True
+    post_reset_login_backend = "django.contrib.auth.backends.ModelBackend"
+    success_url = reverse_lazy("club:profile_edit")
+
+    def form_valid(self, form):
+        response = super().form_valid(form)
+        messages.success(self.request, _("Bienvenue au Club ! Vérifie ta carte : c'est elle que les autres membres verront."))
+        return response
