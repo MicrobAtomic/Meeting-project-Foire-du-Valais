@@ -14,7 +14,8 @@
       </div>
     </div>
     {% if event.localized_description %}<p class="pt-1 text-sm">{{ event.localized_description }}</p>{% endif %}
-    {% if event.cancelled_at %}<p class="chip">{% translate "Événement annulé" %}</p>{% endif %}
+    {% if event.cancelled_at %}<p class="chip">{% translate "Événement annulé" %}</p>
+    {% elif not event.is_past %}<p class="text-sm"><a href="{% url 'club:event_calendar' event.pk %}" class="font-medium text-red-700 hover:underline">📅 {% translate "Ajouter à mon agenda" %}</a></p>{% endif %}
     {% if event.has_bingo or event.has_seating %}
     <div class="space-y-2 border-t border-stone-100 pt-3">
       <h2 class="text-sm font-semibold">{% translate "Animations de la soirée" %}</h2>

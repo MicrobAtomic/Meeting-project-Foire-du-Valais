@@ -2127,3 +2127,10 @@ msgstr "%(n)s au total"
 
 msgid "Nouveaux membres cette année"
 msgstr "Nouveaux membres cette année"
+
+msgid "Ajouter à mon agenda"
+msgstr "Ajouter à mon agenda"
+
+#, python-format
+msgid "Empêché·e ? Fais-toi remplacer : %(url)s"
+msgstr "Empêché·e ? Fais-toi remplacer : %(url)s"

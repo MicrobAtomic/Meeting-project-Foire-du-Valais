@@ -2096,3 +2096,10 @@ msgstr "%(n)s in total"
 
 msgid "Nouveaux membres cette année"
 msgstr "New members this year"
+
+msgid "Ajouter à mon agenda"
+msgstr "Add to my calendar"
+
+#, python-format
+msgid "Empêché·e ? Fais-toi remplacer : %(url)s"
+msgstr "Can't make it? Propose a substitute: %(url)s"

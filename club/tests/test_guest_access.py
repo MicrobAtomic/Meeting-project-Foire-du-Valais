@@ -119,7 +119,7 @@ class GuestAccessTests(TestCase):
     def test_expired_open_session_is_blocked_on_every_member_route_before_cron(self):
         arguments = {"member_detail": self.participant, "member_note": self.participant,
                      "member_photo": self.participant, "member_vcard": self.participant,
-                     "event_detail": self.event, "event_rsvp": self.event,
+                     "event_detail": self.event, "event_rsvp": self.event, "event_calendar": self.event,
                      "member_substitute": self.event, "member_substitute_cancel": self.event, "event_bingo": self.event}
         with patch("django.utils.timezone.now", return_value=self.event.starts_at + timedelta(hours=49)):
             for qualified in MEMBER:

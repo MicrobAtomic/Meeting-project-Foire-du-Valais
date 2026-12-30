@@ -1,17 +1,20 @@
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.http import HttpResponseBadRequest
+from django.http import HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 from django.utils.translation import gettext as _
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.http import require_http_methods
 
 from club.decorators import member_required
 from club.models import RSVP, Substitute
 from club.forms import SubstituteForm
 from club.services.bingo import GRID_SIZE, found_count
+from club.services.calendar import event_ics
 from club.services.events import attendees, invalidate_event_plans, visible_events, with_attendee_counts
 from club.services.access import can_open_profile, visible_members
 from club.services.substitutions import cancel_substitute, request_substitute, require_open_event, require_regular
@@ -129,3 +132,20 @@ def member_substitute_cancel(request, pk):
     except ValidationError as error:
         messages.error(request, " ".join(error.messages))
     return redirect("club:event_detail", pk=event.pk)
+
+
+@member_required
+@require_GET
+def event_calendar(request, pk):
+    """'Ajouter à mon agenda': the event as an .ics file that Apple, Google and Outlook calendars open. Read-only."""
+    me = request.member
+    event = get_object_or_404(visible_events(me).filter(cancelled_at__isnull=True), pk=pk)
+    can_be_replaced = me.kind == me.Kind.MEMBER and event.responses_open  # same rule as the substitute form
+    ics = event_ics(
+        event,
+        event_url=request.build_absolute_uri(reverse("club:event_detail", args=[event.pk])),
+        substitute_url=request.build_absolute_uri(reverse("club:member_substitute", args=[event.pk])) if can_be_replaced else None,
+    )
+    response = HttpResponse(ics, content_type="text/calendar; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{slugify(event.localized_title) or "evenement"}.ics"'
+    return response
